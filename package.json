@@ -26,5 +26,8 @@
   "devDependencies": {
     "@capacitor/cli": "^7.0.1",
     "http-server": "^14.1.1"
+  },
+  "engines": {
+    "node": "22.x"
   }
 }
