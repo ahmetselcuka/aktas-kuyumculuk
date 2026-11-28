@@ -1,290 +1,90 @@
-const FIREBASE_DATABASE_URL =
-  process.env.FIREBASE_DATABASE_URL || "https://aktas-kuyumculuk-default-rtdb.firebaseio.com";
-const FIREBASE_LIVE_RATES_PATH =
-  process.env.FIREBASE_LIVE_RATES_PATH || "aktasKuyumculuk/liveRates.json";
-const PRIMARY_SOURCE_NAME = process.env.PRIMARY_SOURCE_NAME || "GenelPara API";
-const BACKUP_SOURCE_NAME = process.env.BACKUP_SOURCE_NAME || "Gold API + fxapi.app";
-const FETCH_INTERVAL_MS = Number(process.env.FETCH_INTERVAL_MS || 20_000);
-const API_TIMEOUT_MS = Number(process.env.API_TIMEOUT_MS || 10_000);
-const TROY_OUNCE_TO_GRAMS = 31.1034768;
-
-const PRODUCTS = [
-  { key: "22", label: "22 Ayar" },
-  { key: "GA", label: "24 Ayar" },
-  { key: "C", label: "Ceyrek" },
-  { key: "Y", label: "Yarim" },
-  { key: "CMR", label: "Tek Lira" },
-  { key: "ATA", label: "Ata Lira" },
-  { key: "GR", label: "Gremse" }
+import { pathToFileURL } from 'node:url';
+const DATABASE = process.env.FIREBASE_DATABASE_URL || 'https://aktas-kuyumculuk-default-rtdb.firebaseio.com';
+const LIVE_PATH = process.env.FIREBASE_LIVE_RATES_PATH || 'aktasKuyumculuk/liveRates.json';
+const INTERVAL = Math.max(5000, Number(process.env.FETCH_INTERVAL_MS) || 20000);
+const TIMEOUT = Math.max(1000, Number(process.env.API_TIMEOUT_MS) || 15000);
+const SOCKET_URL = 'wss://hrmsocketonly.haremaltin.com/socket.io/?EIO=4&transport=websocket';
+export const PRODUCTS = [
+  ['22','22 Ayar','AYAR22','TRY','gram'],
+  ['GA','24 Ayar','KULCEALTIN','TRY','gram'],
+  ['C','Çeyrek (Yeni)','CEYREK_YENI','TRY','adet'],
+  ['Y','Yarım (Yeni)','YARIM_YENI','TRY','adet'],
+  ['CMR','Tek Lira (Yeni)','TEK_YENI','TRY','adet'],
+  ['ATA','Ata Lira (Yeni)','ATA_YENI','TRY','adet'],
+  ['GR','Gremse (Yeni)','GREMESE_YENI','TRY','adet'],
+  ['GUMUS','Gümüş','GUMUSTRY','TRY','gram'],
+  ['ONS','Ons altın','ONS','USD','ons'],
+  ['HAS','Has altın','ALTIN','TRY','gram']
 ];
-
-const FALLBACK_PRODUCT_RULES = {
-  "22": { type: "karat", multiplier: 22 / 24 },
-  GA: { type: "spot", multiplier: 1 },
-  C: { type: "ratio", ratioKey: "C" },
-  Y: { type: "ratio", ratioKey: "Y" },
-  CMR: { type: "ratio", ratioKey: "CMR" },
-  ATA: { type: "ratio", ratioKey: "ATA" },
-  GR: { type: "ratio", ratioKey: "GR" }
-};
-
-const DEFAULT_REFERENCE_RATES = {
-  "22": { buy: 6280, sell: 6490 },
-  GA: { buy: 6900, sell: 6980 },
-  C: { buy: 11180, sell: 11510 },
-  Y: { buy: 22370, sell: 23000 },
-  CMR: { buy: 45630, sell: 46800 },
-  ATA: { buy: 45630, sell: 46900 },
-  GR: { buy: 110790, sell: 114090 }
-};
-
-function parseNumber(value) {
-  if (typeof value === "number") return value;
-  if (typeof value !== "string") return Number.NaN;
-  if (value.includes(",")) return Number(value.replace(/\./g, "").replace(",", "."));
-  return Number(value);
+function numeric(v) {
+  if (typeof v === 'number') return v;
+  if (typeof v !== 'string' || !v.trim()) return NaN;
+  return Number(v.includes(',') ? v.replace(/\./g,'').replace(',','.') : v);
 }
-
-function normalizeTrend(direction) {
-  if (direction === "moneyDown" || direction === "down") return "down";
-  if (direction === "moneyUp" || direction === "up") return "up";
-  return "flat";
+function sourceTime(value) {
+  const m = /^(\d{2})-(\d{2})-(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(value || '');
+  if (!m) throw Error('Harem fiyat tarihi eksik');
+  const iso = `${m[3]}-${m[2]}-${m[1]}T${m[4]}:${m[5]}:${m[6]}+03:00`;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms) || ms > Date.now() + 300000) throw Error('Harem fiyat tarihi geçersiz');
+  return new Date(ms).toISOString();
 }
-
-function buildApiUrl() {
-  const params = new URLSearchParams({
-    list: "altin",
-    sembol: PRODUCTS.map((item) => item.key).join(",")
+export function mapHaremPayload(payload) {
+  const rates = PRODUCTS.map(([key,label,code,currency,unit]) => {
+    const r = payload?.data?.[code];
+    if (!r || r.code !== code) throw Error(`Harem ürünü eksik: ${code}`);
+    const buy = numeric(r.alis), sell = numeric(r.satis), close = numeric(r.kapanis);
+    if (![buy,sell].every(n => Number.isFinite(n) && n > 0) || sell < buy) throw Error(`Geçersiz Harem fiyatı: ${code}`);
+    return {key,label,buy,sell,currency,unit,sourceCode:code,updatedAt:sourceTime(r.tarih),
+      trend:['up','down'].includes(r.dir?.satis_dir) ? r.dir.satis_dir : 'flat',
+      change:close > 0 ? ((sell-close)/close*100).toFixed(2) : '0.00'};
   });
-
-  return `https://api.genelpara.com/json/?${params.toString()}`;
+  return {source:'Harem Altın · Yeni tarihli',updatedAt:new Date(Math.min(...rates.map(r=>Date.parse(r.updatedAt)))).toISOString(),
+    receivedAt:new Date().toISOString(),rates};
 }
-
-function buildFirebaseUrl() {
-  return `${FIREBASE_DATABASE_URL}/${FIREBASE_LIVE_RATES_PATH}`;
-}
-
-async function fetchJson(url) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: controller.signal
-    });
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-
-    return await response.json();
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-function mapPayload(payload) {
-  if (payload?.success === false) {
-    throw new Error(payload.error || "GenelPara istegi basarisiz.");
-  }
-
-  const data = payload?.data ?? {};
-  const rates = PRODUCTS.map((item) => {
-    const source = data[item.key];
-    if (!source) {
-      throw new Error(`Eksik veri: ${item.key}`);
-    }
-
-    return {
-      key: item.key,
-      label: item.label,
-      buy: parseNumber(source.alis),
-      sell: parseNumber(source.satis),
-      trend: normalizeTrend(source.yon),
-      change: source.degisim ?? source.oran ?? "+0,00"
+// Engine.IO v4 / Socket.IO default namespace, as used by Harem's public price page.
+// A fresh snapshot is read each cycle. Invalid/partial snapshots never replace stored prices.
+export function fetchHaremPayload() {
+  return new Promise((resolve,reject) => {
+    const socket = new WebSocket(SOCKET_URL);
+    let settled = false;
+    const finish = (error,payload) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); socket.close();
+      error ? reject(error) : resolve(payload);
     };
-  });
-
-  return {
-    source: PRIMARY_SOURCE_NAME,
-    updatedAt: new Date().toISOString(),
-    rates
-  };
-}
-
-function roundToNearestTen(value) {
-  return Math.round(value / 10) * 10;
-}
-
-function indexRates(rates) {
-  return Object.fromEntries(rates.map((rate) => [rate.key, rate]));
-}
-
-async function readExistingFirebasePayload() {
-  try {
-    const response = await fetch(buildFirebaseUrl(), {
-      method: "GET",
-      headers: { Accept: "application/json" }
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    return await response.json();
-  } catch {
-    return null;
-  }
-}
-
-function buildReferenceMetrics(referencePayload) {
-  const canUseReference =
-    referencePayload?.source === PRIMARY_SOURCE_NAME &&
-    Array.isArray(referencePayload?.rates) &&
-    referencePayload.rates.length > 0;
-
-  const indexed = indexRates(canUseReference ? referencePayload.rates : PRODUCTS.map((item) => ({
-    key: item.key,
-    ...DEFAULT_REFERENCE_RATES[item.key],
-    trend: "flat",
-    change: "+0,00"
-  })));
-
-  const ga = indexed.GA ?? DEFAULT_REFERENCE_RATES.GA;
-
-  return {
-    buyRatios: {
-      C: (indexed.C?.buy ?? DEFAULT_REFERENCE_RATES.C.buy) / ga.buy,
-      Y: (indexed.Y?.buy ?? DEFAULT_REFERENCE_RATES.Y.buy) / ga.buy,
-      CMR: (indexed.CMR?.buy ?? DEFAULT_REFERENCE_RATES.CMR.buy) / ga.buy,
-      ATA: (indexed.ATA?.buy ?? DEFAULT_REFERENCE_RATES.ATA.buy) / ga.buy,
-      GR: (indexed.GR?.buy ?? DEFAULT_REFERENCE_RATES.GR.buy) / ga.buy
-    },
-    sellRatios: {
-      C: (indexed.C?.sell ?? DEFAULT_REFERENCE_RATES.C.sell) / ga.sell,
-      Y: (indexed.Y?.sell ?? DEFAULT_REFERENCE_RATES.Y.sell) / ga.sell,
-      CMR: (indexed.CMR?.sell ?? DEFAULT_REFERENCE_RATES.CMR.sell) / ga.sell,
-      ATA: (indexed.ATA?.sell ?? DEFAULT_REFERENCE_RATES.ATA.sell) / ga.sell,
-      GR: (indexed.GR?.sell ?? DEFAULT_REFERENCE_RATES.GR.sell) / ga.sell
-    },
-    spreads: {
-      "22": (indexed["22"]?.sell ?? DEFAULT_REFERENCE_RATES["22"].sell) - (indexed["22"]?.buy ?? DEFAULT_REFERENCE_RATES["22"].buy),
-      GA: (indexed.GA?.sell ?? DEFAULT_REFERENCE_RATES.GA.sell) - (indexed.GA?.buy ?? DEFAULT_REFERENCE_RATES.GA.buy)
-    }
-  };
-}
-
-async function fetchBackupPayload() {
-  const [goldData, usdTryData, referencePayload] = await Promise.all([
-    fetchJson("https://api.gold-api.com/price/XAU"),
-    fetchJson("https://fxapi.app/api/USD/TRY.json"),
-    readExistingFirebasePayload()
-  ]);
-
-  const ounceUsd = parseNumber(goldData.price);
-  const usdTry = parseNumber(usdTryData.rate);
-
-  if (!Number.isFinite(ounceUsd) || !Number.isFinite(usdTry)) {
-    throw new Error("Yedek kaynaklardan gecersiz fiyat geldi.");
-  }
-
-  const gramTry = (ounceUsd * usdTry) / TROY_OUNCE_TO_GRAMS;
-  const metrics = buildReferenceMetrics(referencePayload);
-
-  const rates = PRODUCTS.map((item) => {
-    const rule = FALLBACK_PRODUCT_RULES[item.key];
-    let buy;
-    let sell;
-
-    if (rule.type === "spot") {
-      buy = gramTry;
-      sell = gramTry + metrics.spreads.GA;
-    } else if (rule.type === "karat") {
-      buy = gramTry * rule.multiplier;
-      sell = buy + metrics.spreads["22"];
-    } else {
-      buy = gramTry * metrics.buyRatios[rule.ratioKey];
-      sell = gramTry * metrics.sellRatios[rule.ratioKey];
-    }
-
-    return {
-      key: item.key,
-      label: item.label,
-      buy: roundToNearestTen(buy),
-      sell: roundToNearestTen(sell),
-      trend: "up",
-      change: "+0,00"
+    const timer = setTimeout(()=>finish(Error('Harem bağlantı zaman aşımı')),TIMEOUT);
+    socket.onmessage = ({data}) => {
+      const packet = String(data);
+      try {
+        if (packet.startsWith('0')) socket.send('40');
+        else if (packet === '2') socket.send('3');
+        else if (packet.startsWith('44')) finish(Error('Harem bağlantıyı reddetti'));
+        else if (packet.startsWith('42')) {
+          const [event,payload] = JSON.parse(packet.slice(2));
+          if (event === 'price_changed') finish(null,mapHaremPayload(payload));
+        }
+      } catch (error) { finish(error); }
     };
+    socket.onerror = () => finish(Error('Harem bağlantı hatası'));
+    socket.onclose = () => finish(Error('Harem bağlantısı kapandı'));
   });
-
-  return {
-    source: BACKUP_SOURCE_NAME,
-    updatedAt: new Date().toISOString(),
-    note: "22 Ayar ve diger urunler Gold API spot fiyati uzerinden son basarili GenelPara oranlariyla turetildi.",
-    rates
-  };
 }
-
-async function writeToFirebase(payload) {
-  const response = await fetch(`${FIREBASE_DATABASE_URL}/${FIREBASE_LIVE_RATES_PATH}`, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Firebase yazma hatasi: ${response.status} ${body}`);
-  }
+async function publish(payload) {
+  const response = await fetch(`${DATABASE.replace(/\/$/,'')}/${LIVE_PATH}`,{
+    method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(TIMEOUT)});
+  if (!response.ok) throw Error(`Firebase yazma hatası: ${response.status}`);
 }
-
 async function runOnce() {
-  let payload;
-
-  try {
-    payload = await fetchJson(buildApiUrl()).then(mapPayload);
-  } catch (primaryError) {
-    console.error("GenelPara kullanilamadi, yedek kaynaga geciliyor:", primaryError.message);
-    payload = await fetchBackupPayload();
-  }
-
-  await writeToFirebase(payload);
-
-  const stamp = new Intl.DateTimeFormat("tr-TR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit"
-  }).format(new Date(payload.updatedAt));
-
-  console.log(`[${stamp}] ${payload.rates.length} urun Firebase'e yazildi. Kaynak: ${payload.source}`);
+  const payload = await fetchHaremPayload();
+  if (process.argv.includes('--dry-run')) console.log(JSON.stringify(payload,null,2));
+  else { await publish(payload); console.log(`${payload.rates.length} ürün yazıldı. Kaynak: ${payload.source}; fiyat zamanı: ${payload.updatedAt}`); }
 }
-
-async function runWatch() {
-  let active = false;
-
-  const tick = async () => {
-    if (active) return;
-    active = true;
-
-    try {
-      await runOnce();
-    } catch (error) {
-      console.error("Canli veri guncellenemedi:", error.message);
-    } finally {
-      active = false;
-    }
-  };
-
-  await tick();
-  setInterval(tick, FETCH_INTERVAL_MS);
-}
-
-if (process.argv.includes("--watch")) {
-  await runWatch();
-} else {
-  await runOnce();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (typeof WebSocket !== 'function') throw Error('Harem bağlantısı için Node.js 22 veya üzeri gerekli.');
+  if (process.argv.includes('--watch')) {
+    let active = false;
+    const tick = async () => {if(active)return;active=true;try{await runOnce();}catch(e){console.error('Son fiyatlar korunuyor:',e.message);}finally{active=false;}};
+    await tick(); setInterval(tick,INTERVAL);
+  } else await runOnce();
 }
