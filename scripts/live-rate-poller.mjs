@@ -47,13 +47,14 @@ export function mapHaremPayload(payload) {
 export function fetchHaremPayload() {
   return new Promise((resolve,reject) => {
     const socket = new WebSocket(SOCKET_URL);
-    let settled = false;
+    let settled = false, lastError;
+    const quotes = Object.create(null);
     const finish = (error,payload) => {
       if (settled) return;
       settled = true; clearTimeout(timer); socket.close();
       error ? reject(error) : resolve(payload);
     };
-    const timer = setTimeout(()=>finish(Error('Harem bağlantı zaman aşımı')),TIMEOUT);
+    const timer = setTimeout(()=>finish(lastError || Error('Harem bağlantı zaman aşımı')),TIMEOUT);
     socket.onmessage = ({data}) => {
       const packet = String(data);
       try {
@@ -62,12 +63,20 @@ export function fetchHaremPayload() {
         else if (packet.startsWith('44')) finish(Error('Harem bağlantıyı reddetti'));
         else if (packet.startsWith('42')) {
           const [event,payload] = JSON.parse(packet.slice(2));
-          if (event === 'price_changed') finish(null,mapHaremPayload(payload));
+          if (event === 'price_changed') {
+            // Some events only contain the products that changed on this connection.
+            for (const [,,code] of PRODUCTS) {
+              const quote = payload?.data?.[code];
+              if (quote) quotes[code] = quote;
+            }
+            try { finish(null,mapHaremPayload({data:quotes})); }
+            catch (error) { lastError = error; }
+          }
         }
       } catch (error) { finish(error); }
     };
-    socket.onerror = () => finish(Error('Harem bağlantı hatası'));
-    socket.onclose = () => finish(Error('Harem bağlantısı kapandı'));
+    socket.onerror = e => finish(Error('Harem bağlantı hatası: ' + e.message));
+    socket.onclose = e => finish(lastError || Error('Harem bağlantısı kapandı: ' + e.code));
   });
 }
 async function publish(payload) {
@@ -83,8 +92,26 @@ async function runOnce() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (typeof WebSocket !== 'function') throw Error('Harem bağlantısı için Node.js 22 veya üzeri gerekli.');
   if (process.argv.includes('--watch')) {
-    let active = false;
-    const tick = async () => {if(active)return;active=true;try{await runOnce();}catch(e){console.error('Son fiyatlar korunuyor:',e.message);}finally{active=false;}};
-    await tick(); setInterval(tick,INTERVAL);
+    let failures = 0;
+    async function tick() {
+      const started = Date.now();
+      // Exit a stuck cycle so Railway's on_failure policy can restart the worker.
+      const watchdog = setTimeout(() => {
+        console.error('Fiyat döngüsü yanıt vermedi. Yeniden başlatılıyor.');
+        process.exit(1);
+      }, TIMEOUT * 2 + 10000);
+      try {
+        await runOnce();
+        failures = 0;
+      } catch (error) {
+        failures++;
+        console.error('Son fiyatlar korunuyor:', failures, error.message);
+      } finally {
+        clearTimeout(watchdog);
+      }
+      const delay = failures ? Math.min(INTERVAL, 5000 * failures) : Math.max(1000, INTERVAL - (Date.now() - started));
+      setTimeout(tick, delay);
+    }
+    await tick();
   } else await runOnce();
 }
