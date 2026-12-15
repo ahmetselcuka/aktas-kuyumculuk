@@ -51,11 +51,14 @@ export async function fetchHaremPayload() {
   const response = await fetch('https://www.haremaltin.com/sock_t.php', {
     cache:'no-store', signal:AbortSignal.timeout(Math.min(8000,TIMEOUT))
   });
-  if (!response.ok) throw Error('Harem oturum yanıtı: HTTP ' + response.status);
-  const {t} = await response.json();
-  if (typeof t !== 'string' || !t.trim()) throw Error('Harem oturum bilgisi eksik');
   const url = new URL(SOCKET_URL);
-  url.searchParams.set('t', t);
+  if (response.ok) {
+    const {t} = await response.json();
+    if (typeof t !== 'string' || !t.trim()) throw Error('Harem oturum bilgisi eksik');
+    url.searchParams.set('t', t);
+  } else if (response.status !== 404) {
+    throw Error('Harem oturum yanıtı: HTTP ' + response.status);
+  }
   return new Promise((resolve,reject) => {
     const socket = new WebSocket(url.href);
     let settled = false, lastError;
@@ -86,7 +89,7 @@ export async function fetchHaremPayload() {
         }
       } catch (error) { finish(error); }
     };
-    socket.onerror = e => finish(Error('Harem bağlantı hatası: ' + (e.message || '').replaceAll(t,'[gizli]')));
+    socket.onerror = () => finish(Error('Harem WebSocket bağlantısı kurulamadı'));
     socket.onclose = e => finish(lastError || Error('Harem bağlantısı kapandı: ' + e.code));
   });
 }
