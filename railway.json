@@ -2,6 +2,9 @@
   "$schema": "https://railway.com/railway.schema.json",
   "deploy": {
     "startCommand": "npm run rates:watch",
+    "multiRegionConfig": {
+      "europe-west4-drams3a": { "numReplicas": 1 }
+    },
     "restartPolicyType": "on_failure",
     "restartPolicyMaxRetries": 10
   }
