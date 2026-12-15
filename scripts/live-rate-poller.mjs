@@ -1,4 +1,6 @@
 import { pathToFileURL } from 'node:url';
+import { subscribe } from 'node:diagnostics_channel';
+import { setDefaultResultOrder } from 'node:dns';
 const DATABASE = process.env.FIREBASE_DATABASE_URL || 'https://aktas-kuyumculuk-default-rtdb.firebaseio.com';
 const LIVE_PATH = process.env.FIREBASE_LIVE_RATES_PATH || 'aktasKuyumculuk/liveRates.json';
 const INTERVAL = Math.max(5000, Number(process.env.FETCH_INTERVAL_MS) || 20000);
@@ -99,6 +101,17 @@ async function runOnce() {
   else { await publish(payload); console.log(`${payload.rates.length} ürün yazıldı. Kaynak: ${payload.source}; fiyat zamanı: ${payload.updatedAt}`); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // Keep the session and socket on the same address family on dual-stack hosts.
+  setDefaultResultOrder('ipv4first');
+  // Report only status codes, never the request URL containing the session token.
+  subscribe('undici:request:headers', ({request,response}) => {
+    if (String(request.origin).includes('hrmsocketonly.haremaltin.com') && response.statusCode !== 101)
+      console.error('Harem WebSocket HTTP',response.statusCode);
+  });
+  subscribe('undici:request:error', ({request,error}) => {
+    if (String(request.origin).includes('hrmsocketonly.haremaltin.com') && error.code)
+      console.error('Harem ağ hatası',error.code);
+  });
   if (typeof WebSocket !== 'function') throw Error('Harem bağlantısı için Node.js 22 veya üzeri gerekli.');
   if (process.argv.includes('--watch')) {
     let failures = 0;
