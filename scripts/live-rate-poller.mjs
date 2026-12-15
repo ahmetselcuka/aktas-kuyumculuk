@@ -44,9 +44,18 @@ export function mapHaremPayload(payload) {
 }
 // Engine.IO v4 / Socket.IO default namespace, as used by Harem's public price page.
 // A fresh snapshot is read each cycle. Invalid/partial snapshots never replace stored prices.
-export function fetchHaremPayload() {
+export async function fetchHaremPayload() {
+  // Use the same short-lived connection token as Harem's public price page.
+  const response = await fetch('https://www.haremaltin.com/sock_t.php', {
+    cache:'no-store', signal:AbortSignal.timeout(Math.min(8000,TIMEOUT))
+  });
+  if (!response.ok) throw Error('Harem oturum yanıtı: HTTP ' + response.status);
+  const {t} = await response.json();
+  if (typeof t !== 'string' || !t.trim()) throw Error('Harem oturum bilgisi eksik');
+  const url = new URL(SOCKET_URL);
+  url.searchParams.set('t', t);
   return new Promise((resolve,reject) => {
-    const socket = new WebSocket(SOCKET_URL);
+    const socket = new WebSocket(url.href);
     let settled = false, lastError;
     const quotes = Object.create(null);
     const finish = (error,payload) => {
@@ -75,7 +84,7 @@ export function fetchHaremPayload() {
         }
       } catch (error) { finish(error); }
     };
-    socket.onerror = e => finish(Error('Harem bağlantı hatası: ' + e.message));
+    socket.onerror = e => finish(Error('Harem bağlantı hatası: ' + (e.message || '').replaceAll(t,'[gizli]')));
     socket.onclose = e => finish(lastError || Error('Harem bağlantısı kapandı: ' + e.code));
   });
 }
